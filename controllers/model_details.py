@@ -41,6 +41,8 @@ class ModelDetails(http.Controller):
             }
 
             for field in odoo_model.field_id:
+                if field.ttype == 'binary':
+                    continue
                 data["fields"][field.name] = field.ttype
 
         elif data_like == 'schema_like':

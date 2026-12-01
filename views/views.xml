@@ -95,6 +95,7 @@
                     <group name="data" string="Data like">
                         <field name="api_like" />
                         <field name="schema_like" />
+                        <field name="include_archived" />
                     </group>
                     <group>
                         <field name="progress" widget="dump_progress_bar" />

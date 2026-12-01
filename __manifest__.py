@@ -15,7 +15,7 @@
     'category': 'Technical',
     'version': '19.0',
 
-    'depends': ['base', 'stock'],
+    'depends': ['base', 'stock', 'stock_landed_costs'],
 
     'external_dependencies': {
         'python': [
@@ -41,6 +41,7 @@
         'groups/kafka_admin.xml',
         'security/ir.model.access.csv',
         'data/ir_cron.xml',
+        'data/followed_models_data.xml',
         'menu/root.xml',
         'views/views.xml',
         'actions/actions.xml',

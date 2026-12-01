@@ -48,7 +48,7 @@ class KafkaAsyncMixin(models.AbstractModel):
 
     def _prepare_vals(self, record, vals):
         """
-        Prepare a dictionary of vals, resolving relational fields to labels
+        Prepare a dictionary of vals, resolving relational fields to labels and skipping binary fields
         """
         processed = {}
         for field, value in vals.items():
@@ -57,7 +57,13 @@ class KafkaAsyncMixin(models.AbstractModel):
                 processed[field] = value
                 continue
 
+            if field_obj.type == "binary":
+                continue
+
             if field_obj.type == "many2one":
+                if isinstance(value, (list, tuple)) and len(value) == 2 and isinstance(value[0], int) and isinstance(value[1], str):
+                    processed[field] = value[1]
+                    continue
                 # Leverage Odoo's batch prefetching
                 relation_record = record[field]
                 if relation_record:
@@ -76,6 +82,12 @@ class KafkaAsyncMixin(models.AbstractModel):
                 processed[field] = value
 
         return processed
+
+    def _get_followed_info(self):
+        """Return cached followed.model config dict for this model, or None."""
+        if self._name in ("followed.model", "kafka.message.handler", "bootstrap.servers", "dump"):
+            return None
+        return self.env["followed.model"].sudo()._get_followed_models_map().get(self._name)
 
     def _is_origin_accepted(self):
         """
@@ -157,7 +169,77 @@ class KafkaAsyncMixin(models.AbstractModel):
 
 
 
-    def _create_kafka_message_async(self, records, vals_list, operation_type, data_like):
+    def _get_stored_scalar_fields(self):
+        """Return stored scalar column names (excluding relational/binary/html) without triggering computes."""
+        excluded_types = (
+            "many2one",
+            "one2many",
+            "many2many",
+            "binary",
+            "html",
+            "reference",
+            "many2one_reference",
+        )
+        return [
+            fname
+            for fname, fobj in self._fields.items()
+            if fname != "id"
+            and getattr(fobj, "store", False)
+            and getattr(fobj, "column_type", None)
+            and fobj.type not in excluded_types
+        ]
+
+    def _enrich_api_vals_without_compute(self, record, processed_vals, db_row=None, scalar_fields=None):
+        """Fill missing stored scalar fields (including _rec_name/create_date/write_date) from cache or raw SQL row."""
+        fields_to_check = list(scalar_fields) if scalar_fields is not None else record._get_stored_scalar_fields()
+        rec_name = getattr(record, "_rec_name", None)
+        if rec_name and rec_name not in fields_to_check:
+            rec_fobj = record._fields.get(rec_name)
+            if (
+                rec_fobj
+                and getattr(rec_fobj, "store", False)
+                and getattr(rec_fobj, "column_type", None)
+                and rec_fobj.type not in ("many2one", "one2many", "many2many", "binary", "html", "reference", "many2one_reference")
+            ):
+                fields_to_check.append(rec_name)
+
+        cache = record.env.cache
+        lang = record.env.lang
+
+        for fname in fields_to_check:
+            if fname in processed_vals:
+                continue
+            fobj = record._fields.get(fname)
+            if not fobj:
+                continue
+
+            val = None
+            has_val = False
+            try:
+                if cache.contains(record, fobj):
+                    val = cache.get(record, fobj)
+                    has_val = True
+            except Exception:
+                has_val = False
+
+            if not has_val and db_row is not None and fname in db_row:
+                val = db_row.get(fname)
+                has_val = True
+
+            if not has_val or val is None:
+                continue
+
+            if getattr(fobj, "translate", False) and isinstance(val, dict):
+                val = val.get(lang) or val.get("es_MX") or val.get("en_US") or next((v for v in val.values() if v), None)
+                if val is None:
+                    continue
+
+            if fobj.type != "boolean" and val is False:
+                continue
+
+            processed_vals[fname] = val
+
+    def _create_kafka_message_async(self, records, vals_list, operation_type, data_like, db_rows_by_id=None):
         """
         Prepare messages for records and submit to executor.
         For create/write, vals_list is required. For delete, pass None.
@@ -167,9 +249,12 @@ class KafkaAsyncMixin(models.AbstractModel):
 
         messages = []
         if vals_list:
+            scalar_fields = records._get_stored_scalar_fields() if (data_like == 'api_like' and records) else None
             for record, vals in zip(records, vals_list):
                 if data_like == 'api_like':
                     processed_vals = self._prepare_vals(record, vals)
+                    db_row = db_rows_by_id.get(record.id) if db_rows_by_id else None
+                    self._enrich_api_vals_without_compute(record, processed_vals, db_row=db_row, scalar_fields=scalar_fields)
                     if 'state' in record._fields and 'state' not in processed_vals:
                         try:
                             processed_vals['state'] = record.state
@@ -236,28 +321,43 @@ class KafkaAsyncMixin(models.AbstractModel):
 
 
     def write(self, vals):
-        is_followed = self.env["followed.model"].sudo().search([
-            ("model.model", "=", self._name),
-            ("active", "=", True)
-        ], limit=1)
+        followed_info = self._get_followed_info()
         res = super().write(vals) 
         
-        if is_followed and res:
+        if followed_info and res:
             self.env.cr.flush()
-            
-            if is_followed.api_like:
+
+            rows_by_id = {}
+            if followed_info.get("schema_like"):
                 try:
-                    vals_list = [vals] * len(self)  
-                    self._create_kafka_message_async(self, vals_list=vals_list, operation_type="update", data_like="api_like")
+                    # Batch fetch all database rows in one SQL query instead of N queries in a loop!
+                    rows = self.query_ids(self.ids, self._name)
+                    rows_by_id = {row['id']: row for row in rows}
+                except Exception:
+                    _logger.error("Error fetching schema_like rows for write", exc_info=True)
+            elif followed_info.get("api_like"):
+                try:
+                    scalar_cols = ["id"] + self._get_stored_scalar_fields()
+                    rows = self.query_ids(self.ids, self._name, fields=scalar_cols)
+                    rows_by_id = {row['id']: row for row in rows}
+                except Exception:
+                    _logger.warning("Error fetching stored scalar columns for api_like write", exc_info=True)
+
+            if followed_info.get("api_like"):
+                try:
+                    vals_list = [vals] * len(self)
+                    self._create_kafka_message_async(
+                        self,
+                        vals_list=vals_list,
+                        operation_type="update",
+                        data_like="api_like",
+                        db_rows_by_id=rows_by_id,
+                    )
                 except Exception:
                     _logger.error("Error preparing Kafka messages for write", exc_info=True)
 
-            if is_followed.schema_like:
+            if followed_info.get("schema_like"):
                 try:
-                    # Batch fetch all database rows in one SQL query instead of N queries in a loop!
-                    ids = self.ids
-                    rows = self.query_ids(ids, self._name)
-                    rows_by_id = {row['id']: row for row in rows}
                     vals_list = [rows_by_id[record.id] for record in self if record.id in rows_by_id]
                     if vals_list:
                         self._create_kafka_message_async(self, vals_list=vals_list, operation_type="update", data_like="schema_like")
@@ -270,22 +370,41 @@ class KafkaAsyncMixin(models.AbstractModel):
     @api.model
     def create(self, vals):
         record = super().create(vals)
-        is_followed = self.env["followed.model"].sudo().search([
-            ("model.model", "=", self._name),
-            ("active", "=", True)
-        ], limit=1)
-        if is_followed: 
-            if is_followed.api_like:
-                try:
-                    self._create_kafka_message_async(record, vals_list=[vals], operation_type="create", data_like="api_like")
-                except Exception:
-                    _logger.error("Error preparing Kafka messages for create", exc_info=True)
-
-            if is_followed.schema_like:
+        followed_info = self._get_followed_info()
+        if followed_info:
+            rows_by_id = {}
+            if followed_info.get("schema_like"):
                 try:
                     rows = self.query_ids([record.id], record._name)
                     if rows:
-                        self._create_kafka_message_async(record, vals_list=[rows[0]], operation_type="create", data_like="schema_like")
+                        rows_by_id = {rows[0]['id']: rows[0]}
+                except Exception:
+                    _logger.error("Error fetching schema_like row for create", exc_info=True)
+            elif followed_info.get("api_like"):
+                try:
+                    scalar_cols = ["id"] + record._get_stored_scalar_fields()
+                    rows = self.query_ids([record.id], record._name, fields=scalar_cols)
+                    if rows:
+                        rows_by_id = {rows[0]['id']: rows[0]}
+                except Exception:
+                    _logger.warning("Error fetching stored scalar columns for api_like create", exc_info=True)
+
+            if followed_info.get("api_like"):
+                try:
+                    self._create_kafka_message_async(
+                        record,
+                        vals_list=[vals],
+                        operation_type="create",
+                        data_like="api_like",
+                        db_rows_by_id=rows_by_id,
+                    )
+                except Exception:
+                    _logger.error("Error preparing Kafka messages for create", exc_info=True)
+
+            if followed_info.get("schema_like"):
+                try:
+                    if record.id in rows_by_id:
+                        self._create_kafka_message_async(record, vals_list=[rows_by_id[record.id]], operation_type="create", data_like="schema_like")
                 except Exception:
                     _logger.error("Error preparing Kafka messages for create", exc_info=True)
         return record
@@ -295,21 +414,18 @@ class KafkaAsyncMixin(models.AbstractModel):
     # Overridden unlink
     # ------------------------------
     def unlink(self):
-        is_followed = self.env["followed.model"].sudo().search([
-            ("model.model", "=", self._name),
-            ("active", "=", True)
-        ], limit=1)
-        if is_followed:
+        followed_info = self._get_followed_info()
+        if followed_info:
             records_to_notify = list(self)  # copy before deletion
             result = super().unlink()
             if records_to_notify:
-                if is_followed.api_like:
+                if followed_info.get("api_like"):
                     try:
                         self._create_kafka_message_async(records_to_notify, vals_list=None, operation_type="delete", data_like="api_like")
                     except Exception:
                         _logger.error("Error preparing Kafka messages for delete", exc_info=True)
 
-                if is_followed.schema_like:
+                if followed_info.get("schema_like"):
                     try:
                         self._create_kafka_message_async(records_to_notify, vals_list=None, operation_type="delete", data_like="schema_like")
                     except Exception:

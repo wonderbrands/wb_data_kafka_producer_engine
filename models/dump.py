@@ -20,8 +20,19 @@ class Dump(models.Model):
     end_id = fields.Integer(string='End ID', required=True, default=0)
     api_like = fields.Boolean('API Like', default=True)
     schema_like = fields.Boolean('Schema Like', default=False)
+    include_archived = fields.Boolean('Include Archived', default=True)
     progress = fields.Integer(default=0, readonly=True)
     total = fields.Integer(default=0, readonly=True)
+
+    def _get_safe_api_like_dump_fields(self, model):
+        """Return stored fields safe for api_like dumps (no binary, no heavy one2many/chatter M2M)."""
+        excluded_m2m = {'message_partner_ids', 'message_follower_ids', 'activity_ids'}
+        return [
+            fname for fname, fobj in model._fields.items()
+            if getattr(fobj, 'store', False)
+            and fobj.type not in ('binary', 'one2many')
+            and fname not in excluded_m2m
+        ]
 
     @api.constrains('model', 'start_id', 'end_id')
     def _check_ids_exist(self):
@@ -37,13 +48,14 @@ class Dump(models.Model):
             if record.start_id > record.end_id:
                 raise ValidationError(_("El ID de inicio no puede ser mayor que el ID del final."))
             
+            model_env = self.env[model_name].with_context(active_test=not record.include_archived)
             # Check existence of start_id
-            start_record = self.env[model_name].search([('id', '=', record.start_id)], limit=1)
+            start_record = model_env.search([('id', '=', record.start_id)], limit=1)
             if not start_record:
                 raise ValidationError(_("El ID de inicio (%s) no existe en el modelo %s.") % (record.start_id, model_name))
             
             # Check existence of end_id
-            end_record = self.env[model_name].search([('id', '=', record.end_id)], limit=1)
+            end_record = model_env.search([('id', '=', record.end_id)], limit=1)
             if not end_record:
                 raise ValidationError(_("El ID del final (%s) no existe en el modelo %s.") % (record.end_id, model_name))
 
@@ -75,10 +87,11 @@ class Dump(models.Model):
         
         try:
             model_name = self.model.model
+            model_env = self.env[model_name].with_context(active_test=not self.include_archived)
             # Search by ID range
             domain = [('id', '>=', self.start_id), ('id', '<=', self.end_id)]
             # Use search to get IDs, then browse in batches to avoid loading all records at once if many
-            to_dump_ids = self.env[model_name].search(domain, order='id asc').ids
+            to_dump_ids = model_env.search(domain, order='id asc').ids
             
             total_count = len(to_dump_ids)
             self.write({'total': total_count})
@@ -98,18 +111,20 @@ class Dump(models.Model):
                 if not self.env['kafka.message.handler']._ensure_topic_exists(f"{model_name}-_-schema_like", model_info=model_info):
                     _logger.warning("Topic %s-_-schema_like does not exist and could not be created. Records will be created as pending.", model_name)
 
+            safe_api_fields = self._get_safe_api_like_dump_fields(model_env) if self.api_like else []
+
             # Process in batches
             batch_size = 100
             progress = 0
             
             for i in range(0, total_count, batch_size):
                 batch_ids = to_dump_ids[i:i + batch_size]
-                batch_records = self.env[model_name].browse(batch_ids)
+                batch_records = model_env.browse(batch_ids)
                 
                 handlers_to_create = []
 
                 if self.api_like:
-                    records_data = batch_records.read()
+                    records_data = batch_records.read(safe_api_fields)
                     records_dict = {r['id']: r for r in records_data}
 
                 if self.schema_like:
