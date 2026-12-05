@@ -218,7 +218,7 @@ class KafkaMessageHandler(models.Model):
 
         def worker():
             try:
-                with odoo.registry(dbname).cursor() as cr:
+                with odoo.modules.registry.Registry(dbname).cursor() as cr:
                     env = api.Environment(cr, odoo.SUPERUSER_ID, {})
                     m_info = env['followed.model'].browse(model_info_id) if model_info_id else None
                     env['kafka.message.handler']._ensure_topic_exists(topic_name, model_info=m_info)

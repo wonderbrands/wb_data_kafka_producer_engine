@@ -15,24 +15,12 @@
     'category': 'Technical',
     'version': '19.0',
 
-    'depends': ['base', 'stock', 'stock_landed_costs'],
+    'depends': ['base', 'account', 'stock', 'stock_landed_costs'],
 
     'external_dependencies': {
         'python': [
-            'aiokafka',
-            'async_timeout',
-            'aws_msk_iam_sasl_signer',
-            'boto3',
-            'botocore',
-            'click',
             'confluent_kafka',
-            'jmespath',
-            'packaging',
-            'dateutil',
-            's3transfer',
-            'six',
-            'typing_extensions',
-            'urllib3',
+            'aws_msk_iam_sasl_signer',
         ],
     },
 

@@ -23,7 +23,7 @@ def _process_postcommit_batch(dbname, snapshot):
         return
 
     try:
-        with odoo.registry(dbname).cursor() as cr:
+        with odoo.modules.registry.Registry(dbname).cursor() as cr:
             env = api.Environment(cr, odoo.SUPERUSER_ID, {})
             base = env["base"]
             handler_env = env["kafka.message.handler"]
@@ -275,7 +275,7 @@ class KafkaAsyncMixin(models.AbstractModel):
         
         try:
             # Correct way to get registry
-            with odoo.registry(dbname).cursor() as cr:
+            with odoo.modules.registry.Registry(dbname).cursor() as cr:
                 # Use SUPERUSER_ID to avoid permission issues
                 env = api.Environment(cr, odoo.SUPERUSER_ID, {})
                 
