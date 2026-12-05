@@ -222,6 +222,8 @@ class KafkaAsyncMixin(models.AbstractModel):
 
     def _get_followed_info(self):
         """Return cached followed.model config dict for this model, or None."""
+        if not self.env.registry.ready:
+            return None
         if self._name in ("followed.model", "kafka.message.handler", "bootstrap.servers", "dump"):
             return None
         return self.env["followed.model"].sudo()._get_followed_models_map().get(self._name)
@@ -530,6 +532,16 @@ class KafkaAsyncMixin(models.AbstractModel):
                     "schema_like": schema_like,
                 }
 
+    def _write_multi(self, vals_list):
+        res = super()._write_multi(vals_list)
+        followed_info = self._get_followed_info()
+        if followed_info and self.ids:
+            try:
+                self._enqueue_kafka_postcommit(self.ids, "update", followed_info)
+            except Exception:
+                _logger.error("Error queuing post-commit Kafka messages for _write_multi", exc_info=True)
+        return res
+
     def write(self, vals):
         followed_info = self._get_followed_info()
         res = super().write(vals)
@@ -542,16 +554,16 @@ class KafkaAsyncMixin(models.AbstractModel):
 
         return res
 
-    @api.model
-    def create(self, vals):
-        record = super().create(vals)
+    @api.model_create_multi
+    def create(self, vals_list):
+        records = super().create(vals_list)
         followed_info = self._get_followed_info()
-        if followed_info and record.ids:
+        if followed_info and records.ids:
             try:
-                record._enqueue_kafka_postcommit(record.ids, "create", followed_info)
+                records._enqueue_kafka_postcommit(records.ids, "create", followed_info)
             except Exception:
                 _logger.error("Error queuing post-commit Kafka messages for create", exc_info=True)
-        return record
+        return records
 
     # ------------------------------
     # Overridden unlink
