@@ -12,6 +12,8 @@ class AccountMove(models.Model):
         """
         Enqueue move and line updates after state transitions (_post, button_draft, button_cancel).
         Lines' parent_state is a stored related field updated via cache flush without write().
+        Also enqueues related sale.order and sale.order.line records so computed stored fields
+        (invoice_status, qty_invoiced) stay synced.
         """
         try:
             if not self:
@@ -25,6 +27,17 @@ class AccountMove(models.Model):
                 line_info = lines._get_followed_info()
                 if line_info and lines.ids:
                     lines._enqueue_kafka_postcommit(lines.ids, "update", line_info)
+                if "sale_line_ids" in lines._fields:
+                    sale_lines = lines.mapped("sale_line_ids")
+                    if sale_lines:
+                        sl_info = sale_lines._get_followed_info()
+                        if sl_info and sale_lines.ids:
+                            sale_lines._enqueue_kafka_postcommit(sale_lines.ids, "update", sl_info)
+                        orders = sale_lines.mapped("order_id")
+                        if orders:
+                            so_info = orders._get_followed_info()
+                            if so_info and orders.ids:
+                                orders._enqueue_kafka_postcommit(orders.ids, "update", so_info)
         except Exception:
             _logger.error("Error queuing post-commit Kafka notification for account.move", exc_info=True)
 
