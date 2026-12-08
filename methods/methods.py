@@ -459,14 +459,23 @@ class KafkaAsyncMixin(models.AbstractModel):
         return res[0] if res else None
 
 
+    _EXTRA_NON_STORED_API_FIELDS = {
+        "stock.picking": ("picking_type_code",),
+        "product.product": ("sku_classification",),
+    }
+
     def _get_safe_api_like_fields(self, model):
-        """Return stored fields safe for api_like reads (skip binary, one2many, chatter M2M)."""
-        return [
+        """Return stored fields safe for api_like reads (skip binary, one2many, chatter M2M), plus whitelisted non-stored fields."""
+        fields_list = [
             fname for fname, fobj in model._fields.items()
             if getattr(fobj, "store", False)
             and fobj.type not in ("binary", "one2many")
             and fname not in _EXCLUDED_API_M2M
         ]
+        for fname in self._EXTRA_NON_STORED_API_FIELDS.get(model._name, ()):
+            if fname in model._fields and fname not in fields_list:
+                fields_list.append(fname)
+        return fields_list
 
     def _enqueue_kafka_postcommit(self, rec_ids, operation_type, followed_info, delete_payloads=None):
         """Coalesce record changes per transaction and dispatch after Postgres COMMIT."""

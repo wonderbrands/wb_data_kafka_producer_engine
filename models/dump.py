@@ -24,15 +24,24 @@ class Dump(models.Model):
     progress = fields.Integer(default=0, readonly=True)
     total = fields.Integer(default=0, readonly=True)
 
+    _EXTRA_NON_STORED_API_FIELDS = {
+        "stock.picking": ("picking_type_code",),
+        "product.product": ("sku_classification",),
+    }
+
     def _get_safe_api_like_dump_fields(self, model):
-        """Return stored fields safe for api_like dumps (no binary, no heavy one2many/chatter M2M)."""
+        """Return stored fields safe for api_like dumps (no binary, no heavy one2many/chatter M2M), plus whitelisted non-stored fields."""
         excluded_m2m = {'message_partner_ids', 'message_follower_ids', 'activity_ids'}
-        return [
+        fields_list = [
             fname for fname, fobj in model._fields.items()
             if getattr(fobj, 'store', False)
             and fobj.type not in ('binary', 'one2many')
             and fname not in excluded_m2m
         ]
+        for fname in self._EXTRA_NON_STORED_API_FIELDS.get(model._name, ()):
+            if fname in model._fields and fname not in fields_list:
+                fields_list.append(fname)
+        return fields_list
 
     @api.constrains('model', 'start_id', 'end_id')
     def _check_ids_exist(self):
