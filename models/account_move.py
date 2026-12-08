@@ -112,3 +112,28 @@ class AccountPartialReconcile(models.Model):
         except Exception:
             _logger.error("Error queuing post-commit Kafka notification on partial reconcile unlink", exc_info=True)
         return res
+
+
+class AccountFullReconcile(models.Model):
+    _inherit = "account.full.reconcile"
+
+    @api.model_create_multi
+    def create(self, vals_list):
+        records = super().create(vals_list)
+        try:
+            affected = records.mapped("reconciled_line_ids")
+            if affected:
+                affected._notify_kafka_reconciliation(affected)
+        except Exception:
+            _logger.error("Error queuing post-commit Kafka notification on full reconcile create", exc_info=True)
+        return records
+
+    def unlink(self):
+        affected = self.mapped("reconciled_line_ids")
+        res = super().unlink()
+        try:
+            if affected:
+                affected._notify_kafka_reconciliation(affected)
+        except Exception:
+            _logger.error("Error queuing post-commit Kafka notification on full reconcile unlink", exc_info=True)
+        return res

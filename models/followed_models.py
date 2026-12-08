@@ -41,7 +41,15 @@ class FollowedModel(models.Model):
     @api.model
     def _register_default_models(self):
         """Idempotently register default API-like analytics models in followed.model."""
-        target_models = ('res.partner', 'account.journal', 'stock.landed.cost', 'crm.team')
+        target_models = (
+            'res.partner',
+            'account.journal',
+            'stock.landed.cost',
+            'crm.team',
+            'stock.picking.type',
+            'account.full.reconcile',
+            'account.partial.reconcile',
+        )
         IrModel = self.env['ir.model'].sudo()
         for model_name in target_models:
             ir_model = IrModel.search([('model', '=', model_name)], limit=1)
