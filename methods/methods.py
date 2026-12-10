@@ -198,15 +198,22 @@ class KafkaAsyncMixin(models.AbstractModel):
                 continue
 
             if field_obj.type == "many2one":
+                emit_partner_id = field == "partner_id" and record._name.startswith("account.")
                 if isinstance(value, (list, tuple)) and len(value) == 2 and isinstance(value[0], int) and isinstance(value[1], str):
                     processed[field] = value[1]
+                    if emit_partner_id:
+                        processed["partner_odoo_id"] = value[0]
                     continue
                 # Leverage Odoo's batch prefetching
                 relation_record = record[field]
                 if relation_record:
                     processed[field] = self._record_label(relation_record)
+                    if emit_partner_id:
+                        processed["partner_odoo_id"] = relation_record.id
                 else:
                     processed[field] = value
+                    if emit_partner_id:
+                        processed["partner_odoo_id"] = None
 
             elif field_obj.type in ("one2many", "many2many"):
                 relation_records = record[field]

@@ -5,6 +5,7 @@ import uuid
 import logging
 import time
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from confluent_kafka import Producer, Consumer, TopicPartition
 from confluent_kafka.admin import AdminClient, NewTopic
@@ -28,6 +29,9 @@ class KafkaMessageHandler(models.Model):
 
     _cached_producer = None
     _known_topics = set()
+    _topics_checking = set()
+    _topics_lock = threading.Lock()
+    _topic_check_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="kafka-topic-check")
     _broker_status = {
         'available': True,
         'last_failure': 0.0,
@@ -207,11 +211,15 @@ class KafkaMessageHandler(models.Model):
     # ---------------------------------------------------------
     def _ensure_topic_exists_async(self, topic_name, model_info=None):
         """Ensure topic exists without blocking caller execution."""
-        if not topic_name or topic_name in KafkaMessageHandler._known_topics:
+        if not topic_name:
             return True
 
-        if self._is_circuit_open():
-            return False
+        with KafkaMessageHandler._topics_lock:
+            if topic_name in KafkaMessageHandler._known_topics or topic_name in KafkaMessageHandler._topics_checking:
+                return True
+            if self._is_circuit_open():
+                return False
+            KafkaMessageHandler._topics_checking.add(topic_name)
 
         dbname = self.env.cr.dbname
         model_info_id = model_info.id if model_info else False
@@ -224,8 +232,16 @@ class KafkaMessageHandler(models.Model):
                     env['kafka.message.handler']._ensure_topic_exists(topic_name, model_info=m_info)
             except Exception as e:
                 _logger.warning("Background topic check failed for %s: %s", topic_name, e)
+            finally:
+                with KafkaMessageHandler._topics_lock:
+                    KafkaMessageHandler._topics_checking.discard(topic_name)
 
-        threading.Thread(target=worker, daemon=True, name=f"kafka-topic-check-{topic_name}").start()
+        try:
+            KafkaMessageHandler._topic_check_executor.submit(worker)
+        except Exception as e:
+            with KafkaMessageHandler._topics_lock:
+                KafkaMessageHandler._topics_checking.discard(topic_name)
+            _logger.warning("Could not schedule background topic check for %s: %s", topic_name, e)
         return True
 
     def _ensure_topic_exists(self, topic_name, model_info=None):
