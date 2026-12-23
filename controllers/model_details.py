@@ -45,6 +45,9 @@ class ModelDetails(http.Controller):
                     continue
                 data["fields"][field.name] = field.ttype
 
+            if odoo_model.model and odoo_model.model.startswith('account.') and 'partner_id' in data['fields']:
+                data['fields']['partner_odoo_id'] = 'integer'
+
         elif data_like == 'schema_like':
             table_name = request.env[model]._table  # e.g. product_template
 

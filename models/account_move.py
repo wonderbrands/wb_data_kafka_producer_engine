@@ -137,3 +137,59 @@ class AccountFullReconcile(models.Model):
         except Exception:
             _logger.error("Error queuing post-commit Kafka notification on full reconcile unlink", exc_info=True)
         return res
+
+
+class BasePartnerMergeAutomaticWizard(models.TransientModel):
+    _inherit = "base.partner.merge.automatic.wizard"
+
+    def _merge(self, partner_ids, dst_partner=None, extra_checks=True):
+        """Capture account.move / account.move.line IDs before SQL partner merge and re-enqueue updates post-commit."""
+        move_ids = []
+        line_ids = []
+        try:
+            partners = self.env["res.partner"].browse(
+                partner_ids.ids if hasattr(partner_ids, "ids") else partner_ids
+            ).exists()
+            if len(partners) >= 2:
+                if dst_partner and dst_partner in partners:
+                    src_partners = partners - dst_partner
+                else:
+                    src_partners = self._get_ordered_partner(partners.ids)[:-1]
+                src_ids = src_partners.ids
+                if src_ids:
+                    ids_tuple = tuple(src_ids)
+                    if "commercial_partner_id" in self.env["account.move"]._fields:
+                        self.env.cr.execute(
+                            "SELECT id FROM account_move WHERE partner_id IN %s OR commercial_partner_id IN %s",
+                            (ids_tuple, ids_tuple),
+                        )
+                    else:
+                        self.env.cr.execute(
+                            "SELECT id FROM account_move WHERE partner_id IN %s",
+                            (ids_tuple,),
+                        )
+                    move_ids = [row[0] for row in self.env.cr.fetchall()]
+
+                    self.env.cr.execute(
+                        "SELECT id FROM account_move_line WHERE partner_id IN %s",
+                        (ids_tuple,),
+                    )
+                    line_ids = [row[0] for row in self.env.cr.fetchall()]
+        except Exception:
+            _logger.error("Error querying affected account records before partner merge", exc_info=True)
+
+        res = super()._merge(partner_ids, dst_partner=dst_partner, extra_checks=extra_checks)
+
+        try:
+            if move_ids:
+                move_info = self.env["account.move"]._get_followed_info()
+                if move_info:
+                    self.env["account.move"]._enqueue_kafka_postcommit(move_ids, "update", move_info)
+            if line_ids:
+                line_info = self.env["account.move.line"]._get_followed_info()
+                if line_info:
+                    self.env["account.move.line"]._enqueue_kafka_postcommit(line_ids, "update", line_info)
+        except Exception:
+            _logger.error("Error queuing post-commit Kafka notification on partner merge", exc_info=True)
+
+        return res
